@@ -126,6 +126,7 @@ async def create_transaction(
             )
 
     tx_dict = tx_in.model_dump()
+    should_replicate = bool(tx_dict.pop("replicate_installments", False))
     if not tx_dict.get("invoice_month") and tx_in.dt_lcto:
         tx_dict["invoice_month"] = tx_in.dt_lcto.strftime("%Y-%m")
 
@@ -141,6 +142,71 @@ async def create_transaction(
         description=f"Transação '{db_tx.description}' cadastrada (R$ {db_tx.value:.2f}, Parcela {db_tx.cur_parcs}/{db_tx.total_parcs})",
         new_values=db_tx,
     )
+
+    # Prolongamento automático de parcelas futuras com o mesmo responsável (se habilitado)
+    if should_replicate and db_tx.total_parcs > 1 and db_tx.cur_parcs < db_tx.total_parcs:
+        from app.services.gemini_service import (
+            add_months,
+            add_months_to_str,
+            descriptions_match,
+            update_installment_description,
+        )
+
+        replicated_txs: List[Transaction] = []
+        base_dt = db_tx.dt_lcto or datetime.now(timezone.utc)
+        base_month = db_tx.invoice_month or base_dt.strftime("%Y-%m")
+
+        for p in range(db_tx.cur_parcs + 1, db_tx.total_parcs + 1):
+            diff = p - db_tx.cur_parcs
+            target_inv_month = add_months_to_str(base_month, diff)
+            target_dt = add_months(base_dt, diff)
+
+            # Evita duplicidade se parcela já existir no mês destino
+            dup_query = select(Transaction).where(
+                Transaction.invoice_month == target_inv_month,
+                Transaction.cur_parcs == p,
+                Transaction.total_parcs == db_tx.total_parcs,
+                Transaction.owner_id == db_tx.owner_id,
+            )
+            if db_tx.card_id is not None:
+                dup_query = dup_query.where(Transaction.card_id == db_tx.card_id)
+            existing_cands = (await db.execute(dup_query)).scalars().all()
+            if any(
+                abs(c.value - db_tx.value) <= 0.05 and descriptions_match(c.description, db_tx.description)
+                for c in existing_cands
+            ):
+                continue
+
+            proj_desc = update_installment_description(db_tx.description, db_tx.cur_parcs, db_tx.total_parcs, p)
+            new_inst = Transaction(
+                dt_lcto=target_dt,
+                description=proj_desc,
+                value=db_tx.value,
+                owner_id=db_tx.owner_id,
+                card_id=db_tx.card_id,
+                type_id=db_tx.type_id,
+                total_parcs=db_tx.total_parcs,
+                cur_parcs=p,
+                comment=f"{db_tx.comment} (Parcela {p}/{db_tx.total_parcs})".strip()
+                if db_tx.comment
+                else f"Parcela {p}/{db_tx.total_parcs} (prolongada automaticamente)",
+                invoice_month=target_inv_month,
+                is_paid=False,
+                is_forecast=True,
+                entry_type=db_tx.entry_type or "expense",
+            )
+            db.add(new_inst)
+            replicated_txs.append(new_inst)
+
+        if replicated_txs:
+            await record_audit_log(
+                db=db,
+                action="CREATE",
+                entity_type="TRANSACTION",
+                entity_id=db_tx.id,
+                description=f"Prolongadas {len(replicated_txs)} parcelas futuras da compra '{db_tx.description}' com o mesmo responsável",
+                new_values={"parent_id": db_tx.id, "owner_id": db_tx.owner_id, "count": len(replicated_txs)},
+            )
 
     await db.commit()
     await db.refresh(db_tx)

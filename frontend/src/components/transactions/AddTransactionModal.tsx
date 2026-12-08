@@ -38,6 +38,7 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = ({
   const [categoryId, setCategoryId] = useState<number>(categories[0]?.id || 1)
   const [curParcs, setCurParcs] = useState<number>(1)
   const [totalParcs, setTotalParcs] = useState<number>(1)
+  const [replicateInstallments, setReplicateInstallments] = useState<boolean>(true)
   const [isForecast, setIsForecast] = useState<boolean>(false)
   const [comment, setComment] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -78,6 +79,7 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = ({
         type_id: categoryId,
         cur_parcs: curParcs,
         total_parcs: totalParcs,
+        replicate_installments: totalParcs > 1 && curParcs < totalParcs ? replicateInstallments : false,
         is_paid: false,
         is_forecast: isForecast,
         entry_type: entryType,
@@ -292,6 +294,27 @@ export const AddTransactionModal: React.FC<AddTransactionModalProps> = ({
               className="w-full px-3.5 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none text-slate-900 dark:text-slate-100"
             />
           </div>
+
+          {/* Prolongar Parcelas Futuras */}
+          {totalParcs > 1 && curParcs < totalParcs && (
+            <div className="flex items-center justify-between p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30">
+              <div>
+                <label htmlFor="add-replicate-parcs" className="text-xs font-bold text-indigo-950 dark:text-indigo-200 cursor-pointer">
+                  Prolongar parcelas restantes ({curParcs + 1}/{totalParcs} até {totalParcs}/{totalParcs})
+                </label>
+                <p className="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
+                  Lança automaticamente nos próximos meses com o mesmo responsável e proteção contra duplicidade.
+                </p>
+              </div>
+              <input
+                id="add-replicate-parcs"
+                type="checkbox"
+                checked={replicateInstallments}
+                onChange={(e) => setReplicateInstallments(e.target.checked)}
+                className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-indigo-300 dark:border-indigo-700 cursor-pointer"
+              />
+            </div>
+          )}
 
           {/* Is Forecast / Previsão Toggle */}
           <div className="flex items-center justify-between p-3.5 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20">

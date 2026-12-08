@@ -14,6 +14,7 @@ from app.schemas.bank_account import (
     BankAccountUpdate,
     BankAccountsSummaryResponse,
 )
+from app.services.audit_service import record_audit_log, serialize_data
 
 router = APIRouter()
 
@@ -135,8 +136,7 @@ async def create_bank_account(payload: BankAccountCreate, db: AsyncSession = Dep
         notes=payload.notes,
     )
     db.add(acc)
-    await db.commit()
-    await db.refresh(acc)
+    await db.flush()
 
     # Inserir saldos iniciais se fornecidos
     if payload.initial_balances:
@@ -147,8 +147,22 @@ async def create_bank_account(payload: BankAccountCreate, db: AsyncSession = Dep
                 balance=b.balance,
             )
             db.add(bal)
-        await db.commit()
-        await db.refresh(acc)
+        await db.flush()
+
+    await record_audit_log(
+        db=db,
+        action="CREATE",
+        entity_type="BANK_ACCOUNT",
+        entity_id=acc.id,
+        description=f"Conta Bancária '{acc.name}' cadastrada ({acc.account_type})",
+        new_values={
+            **(serialize_data(acc) or {}),
+            "initial_balances": [b.model_dump() for b in (payload.initial_balances or [])],
+        },
+    )
+
+    await db.commit()
+    await db.refresh(acc)
 
     owners_res = await db.execute(select(Owner))
     owners_map = {o.id: o for o in owners_res.scalars().all()}
@@ -197,9 +211,21 @@ async def update_bank_account(
                 detail=f"Outra conta com o nome '{payload.name}' já existe.",
             )
 
+    old_snapshot = serialize_data(acc)
+
     update_data = payload.model_dump(exclude_unset=True)
     for field, val in update_data.items():
         setattr(acc, field, val)
+
+    await record_audit_log(
+        db=db,
+        action="UPDATE",
+        entity_type="BANK_ACCOUNT",
+        entity_id=acc.id,
+        description=f"Conta Bancária #{acc.id} '{acc.name}' alterada",
+        old_values=old_snapshot,
+        new_values=serialize_data(acc),
+    )
 
     await db.commit()
     await db.refresh(acc)
@@ -223,6 +249,8 @@ async def update_bank_account_balances(
             detail=f"Conta bancária #{id} não encontrada.",
         )
 
+    old_balances = [{"owner_id": b.owner_id, "balance": b.balance} for b in acc.balances]
+
     # Remover saldos anteriores
     for old_bal in list(acc.balances):
         await db.delete(old_bal)
@@ -236,6 +264,16 @@ async def update_bank_account_balances(
             balance=item.balance,
         )
         db.add(new_bal)
+
+    await record_audit_log(
+        db=db,
+        action="UPDATE",
+        entity_type="BANK_ACCOUNT",
+        entity_id=acc.id,
+        description=f"Saldos por membro da conta #{acc.id} '{acc.name}' atualizados",
+        old_values={"balances": old_balances},
+        new_values={"balances": [b.model_dump() for b in payload.balances]},
+    )
 
     await db.commit()
     await db.refresh(acc)
@@ -254,6 +292,18 @@ async def delete_bank_account(id: int, db: AsyncSession = Depends(get_db)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Conta bancária #{id} não encontrada.",
         )
+
+    old_snapshot = serialize_data(acc) or {}
+    old_snapshot["balances"] = [{"owner_id": b.owner_id, "balance": b.balance} for b in acc.balances]
+
+    await record_audit_log(
+        db=db,
+        action="DELETE",
+        entity_type="BANK_ACCOUNT",
+        entity_id=id,
+        description=f"Conta Bancária #{id} '{acc.name}' excluída",
+        old_values=old_snapshot,
+    )
 
     await db.delete(acc)
     await db.commit()

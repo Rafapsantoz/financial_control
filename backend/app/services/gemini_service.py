@@ -21,6 +21,7 @@ from app.schemas.invoice import (
     InvoiceConfirmResponse,
 )
 from app.schemas.transaction import TransactionResponse
+from app.services.audit_service import record_audit_log, serialize_data
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,43 @@ def normalize_text(text: str) -> str:
     nfkd = unicodedata.normalize("NFKD", text)
     ascii_bytes = nfkd.encode("ascii", "ignore")
     return ascii_bytes.decode("utf-8").strip().upper()
+
+
+def strip_installment_tags(text: str) -> str:
+    """
+    Removes installment markers like 'PARC 02/03', 'PARC02/03', 'Parcela 2/3', '02/03', '2 de 3'
+    to extract the core merchant/purchase description for cross-month uniqueness comparison.
+    """
+    norm = normalize_text(text)
+    if not norm:
+        return ""
+    norm = re.sub(
+        r"[\-\(\[]?\s*(?:PARCELA|PARC\.?)\s*0?\d{1,2}\s*(?:DE|/)\s*0?\d{1,2}\s*[\)\]]?",
+        " ",
+        norm,
+    )
+    norm = re.sub(r"[\-\(\[]?\s*\b0?\d{1,2}\s*/\s*0?\d{1,2}\b\s*[\)\]]?", " ", norm)
+    norm = re.sub(r"[^A-Z0-9\s]", " ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    return norm
+
+
+def descriptions_match(desc_a: str, desc_b: str) -> bool:
+    """Compares two purchase descriptions ignoring installment counters and punctuation."""
+    norm_a = normalize_text(desc_a)
+    norm_b = normalize_text(desc_b)
+    if norm_a and norm_a == norm_b:
+        return True
+    base_a = strip_installment_tags(desc_a)
+    base_b = strip_installment_tags(desc_b)
+    if not base_a or not base_b:
+        return False
+    if base_a == base_b:
+        return True
+    shorter = min(len(base_a), len(base_b))
+    if shorter >= 5 and (base_a in base_b or base_b in base_a):
+        return True
+    return False
 
 
 def decompose_installments(description: str, cur_parcs: int = 1, total_parcs: int = 1) -> Tuple[int, int]:
@@ -224,6 +262,115 @@ def match_category(
     return "Outros", (fallback_cat.id if fallback_cat else None)
 
 
+async def find_matching_existing_transaction(
+    db: AsyncSession,
+    purchase_date: str,
+    amount: float,
+    description: str,
+    card_id: Optional[int] = None,
+    target_month: Optional[str] = None,
+    cur_parcs: int = 1,
+    total_parcs: int = 1,
+) -> Tuple[Optional[Transaction], Optional[str], Optional[str]]:
+    """
+    Smart Uniqueness & Duplicate Check (RN02 Enhanced):
+    Detects BOTH:
+      1. Projected/forecast installments already created for `target_month` (even if the PDF prints
+         the original purchase date or has R$ 0.01-0.05 rounding differences, or updated 'PARC02/03').
+      2. Already-effective transactions in the same billing month or exact purchase date.
+
+    Returns (matched_tx, match_type, reason_message) where match_type is 'forecast', 'exact', or None.
+    """
+    target_value = round(abs(float(amount)), 2)
+
+    parsed_date: Optional[Tuple[int, int, int]] = None
+    try:
+        clean_date = (purchase_date or "").strip()
+        if len(clean_date) >= 10:
+            parsed_date = (int(clean_date[:4]), int(clean_date[5:7]), int(clean_date[8:10]))
+    except Exception:
+        parsed_date = None
+
+    eff_target_month = None
+    if target_month and re.match(r"^\d{4}-(0[1-9]|1[0-2])$", target_month.strip()):
+        eff_target_month = target_month.strip()
+
+    # Strategy A: Match inside the target billing cycle (`invoice_month`), essential for projected installments!
+    if eff_target_month:
+        month_query = select(Transaction).where(Transaction.invoice_month == eff_target_month)
+        if card_id is not None:
+            month_query = month_query.where(Transaction.card_id == card_id)
+        month_res = await db.execute(month_query)
+        month_txs = month_res.scalars().all()
+
+        # Pass A1: Installment match (handles forecast promotion & already-imported installments)
+        if total_parcs > 1:
+            # Prefer forecast match first if both exist, else exact
+            for tx in sorted(month_txs, key=lambda t: (not t.is_forecast, t.id)):
+                if tx.total_parcs == total_parcs and tx.cur_parcs == cur_parcs:
+                    if abs(round(tx.value, 2) - target_value) <= 0.05 and descriptions_match(tx.description, description):
+                        owner_label = tx.owner.name if tx.owner else "Sem responsável"
+                        if tx.is_forecast:
+                            return (
+                                tx,
+                                "forecast",
+                                f"Parcela {cur_parcs}/{total_parcs} já prevista neste mês (ID #{tx.id} • {owner_label} • R$ {tx.value:.2f}). É o mesmo lançamento?",
+                            )
+                        return (
+                            tx,
+                            "exact",
+                            f"Parcela {cur_parcs}/{total_parcs} já lançada neste mês (ID #{tx.id} • {owner_label} • R$ {tx.value:.2f}).",
+                        )
+
+        # Pass A2: Single-payment match in same month + same purchase day
+        if parsed_date and total_parcs == 1:
+            y, m, d = parsed_date
+            for tx in month_txs:
+                if tx.total_parcs == 1 and abs(round(tx.value, 2) - target_value) < 0.01:
+                    if tx.dt_lcto and (tx.dt_lcto.year, tx.dt_lcto.month, tx.dt_lcto.day) == (y, m, d):
+                        if descriptions_match(tx.description, description):
+                            owner_label = tx.owner.name if tx.owner else "Sem responsável"
+                            dt_str = tx.dt_lcto.strftime("%d/%m/%Y")
+                            mtype = "forecast" if tx.is_forecast else "exact"
+                            return (
+                                tx,
+                                mtype,
+                                f"Já cadastrado no sistema (ID #{tx.id} em {dt_str} • {owner_label} • R$ {tx.value:.2f})",
+                            )
+
+    # Strategy B: Exact purchase date match (RN02 baseline fallback)
+    if parsed_date:
+        year, month, day = parsed_date
+        start_dt = datetime(year, month, day, 0, 0, 0, tzinfo=timezone.utc)
+        end_dt = datetime(year, month, day, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
+        query = select(Transaction).where(
+            Transaction.dt_lcto >= start_dt,
+            Transaction.dt_lcto <= end_dt,
+        )
+        if card_id is not None:
+            query = query.where(Transaction.card_id == card_id)
+
+        result = await db.execute(query)
+        existing_transactions = result.scalars().all()
+
+        for tx in existing_transactions:
+            # Do NOT confuse parcel 2/3 on the original purchase date with parcel 1/3 from a prior month!
+            if total_parcs > 1 and tx.total_parcs == total_parcs and tx.cur_parcs != cur_parcs:
+                continue
+            if abs(round(tx.value, 2) - target_value) < 0.01:
+                if descriptions_match(tx.description, description):
+                    dt_str = tx.dt_lcto.strftime("%d/%m/%Y") if tx.dt_lcto else (tx.invoice_month or "")
+                    mtype = "forecast" if tx.is_forecast else "exact"
+                    return (
+                        tx,
+                        mtype,
+                        f"Já cadastrado no sistema (ID #{tx.id} em {dt_str} - R$ {tx.value:.2f})",
+                    )
+
+    return None, None, None
+
+
 async def check_duplicate_transaction(
     db: AsyncSession,
     purchase_date: str,
@@ -231,49 +378,24 @@ async def check_duplicate_transaction(
     description: str,
     card_id: Optional[int] = None,
     target_month: Optional[str] = None,
+    cur_parcs: int = 1,
+    total_parcs: int = 1,
 ) -> tuple[bool, Optional[str]]:
     """
     Implements Business Rule RN02 (Invoice Duplicate Prevention).
-    Verifies if a transaction with matching date, amount, and description already exists in transactions_fapp.
-    Returns (is_duplicate, reason_message).
+    Backwards-compatible wrapper over `find_matching_existing_transaction`.
     """
-    norm_target_desc = normalize_text(description)
-    target_value = round(abs(float(amount)), 2)
-
-    try:
-        clean_date = purchase_date.strip()
-        if len(clean_date) >= 10:
-            year = int(clean_date[:4])
-            month = int(clean_date[5:7])
-            day = int(clean_date[8:10])
-            start_dt = datetime(year, month, day, 0, 0, 0, tzinfo=timezone.utc)
-            end_dt = datetime(year, month, day, 23, 59, 59, 999999, tzinfo=timezone.utc)
-        else:
-            return False, None
-    except Exception:
-        return False, None
-
-    query = select(Transaction).where(
-        Transaction.dt_lcto >= start_dt,
-        Transaction.dt_lcto <= end_dt,
+    matched_tx, _, reason = await find_matching_existing_transaction(
+        db=db,
+        purchase_date=purchase_date,
+        amount=amount,
+        description=description,
+        card_id=card_id,
+        target_month=target_month,
+        cur_parcs=cur_parcs,
+        total_parcs=total_parcs,
     )
-
-    if card_id is not None:
-        query = query.where(Transaction.card_id == card_id)
-
-    result = await db.execute(query)
-    existing_transactions = result.scalars().all()
-
-    for tx in existing_transactions:
-        if abs(round(tx.value, 2) - target_value) < 0.01:
-            norm_db_desc = normalize_text(tx.description)
-            if norm_db_desc == norm_target_desc or (
-                len(norm_target_desc) >= 6 and (norm_target_desc in norm_db_desc or norm_db_desc in norm_target_desc)
-            ):
-                dt_str = tx.dt_lcto.strftime("%d/%m/%Y") if tx.dt_lcto else (tx.invoice_month or "")
-                return True, f"Já cadastrado no sistema (ID #{tx.id} em {dt_str} - R$ {tx.value:.2f})"
-
-    return False, None
+    return (matched_tx is not None), reason
 
 
 def add_months(dt: datetime, n: int) -> datetime:
@@ -463,27 +585,44 @@ async def extract_invoice_from_pdf(
         # Card association
         item.card_id = resolved_card_id
 
-        # Duplicate check (RN02)
-        is_dup, dup_reason = await check_duplicate_transaction(
+        # Duplicate & projected-installment check (RN02 Enhanced)
+        matched_tx, match_type, dup_reason = await find_matching_existing_transaction(
             db=db,
             purchase_date=item.purchase_date,
             amount=item.amount,
             description=item.description,
             card_id=resolved_card_id,
             target_month=extracted.invoice_month_year,
+            cur_parcs=item.current_installment,
+            total_parcs=item.total_installments,
         )
+        is_dup = matched_tx is not None
+
+        # Preserve owner & category from an existing projected/matched installment so manual owner assignments are never lost!
+        if matched_tx is not None:
+            if matched_tx.owner_id is not None:
+                item.owner_id = matched_tx.owner_id
+                if matched_tx.owner:
+                    item.suggested_owner = matched_tx.owner.name
+            if matched_tx.type_id is not None:
+                item.category_id = matched_tx.type_id
+                if matched_tx.category:
+                    item.suggested_category = matched_tx.category.description
 
         # Checagem de duplicidade intra-lote (se enviou 2 fotos com o mesmo lançamento repetido)
         item_date_str = (item.purchase_date or "").strip()
         item_key = f"{item_date_str}_{normalize_text(item.description)}_{round(abs(float(item.amount)), 2)}"
         if not is_dup and item_key in seen_batch_items:
             is_dup = True
+            match_type = "batch"
             dup_reason = "Título duplicado detectado entre as imagens/prints enviados no mesmo lote"
         seen_batch_items.add(item_key)
 
         item.is_duplicate = is_dup
         item.is_duplicate_suspect = is_dup
         item.duplicate_reason = dup_reason
+        item.matched_transaction_id = matched_tx.id if matched_tx else None
+        item.duplicate_match_type = match_type
 
     # 5. Consolidate total invoice amount
     if extracted.total_invoice_amount <= 0.0 and extracted.items:
@@ -522,8 +661,15 @@ async def confirm_invoice_transactions(
     checked_categories: Dict[int, bool] = {}
 
     transactions_to_create: List[Transaction] = []
+    updated_transactions: List[Transaction] = []
+    skipped_count = 0
 
     for idx, item in enumerate(request.items):
+        resolution = (getattr(item, "duplicate_resolution", None) or "").strip().lower()
+        if resolution == "skip":
+            skipped_count += 1
+            continue
+
         eff_card_id = item.card_id if item.card_id is not None else request.card_id
 
         # Validate owner
@@ -572,29 +718,86 @@ async def confirm_invoice_transactions(
         tx_dt = item.dt_lcto
         tx_comment = item.comment
 
-        # Create primary transaction for this installment
-        primary_tx = Transaction(
-            dt_lcto=tx_dt,
-            description=item.description,
-            value=item.value,
-            owner_id=item.owner_id,
-            card_id=eff_card_id,
-            type_id=eff_type_id,
-            total_parcs=item.total_parcs,
-            cur_parcs=item.cur_parcs,
-            is_paid=item.is_paid,
-            is_forecast=item.is_forecast,
-            entry_type=getattr(item, "entry_type", "expense") or "expense",
-            invoice_month=eff_invoice_month,
-            comment=tx_comment,
-        )
-        transactions_to_create.append(primary_tx)
+        # Anti-duplication / Forecast Promotion Check:
+        # If an existing projected forecast matches this installment in the target month (unless user explicitly chose 'create_new'),
+        # promote/update the forecast row (`is_forecast = False`) instead of inserting a duplicate!
+        promoted_tx: Optional[Transaction] = None
+        if resolution != "create_new":
+            matched_id = getattr(item, "matched_transaction_id", None)
+            if resolution == "confirm_forecast" and matched_id:
+                candidate = await db.get(Transaction, matched_id)
+                if candidate is not None:
+                    promoted_tx = candidate
+            elif item.total_parcs > 1 and eff_invoice_month:
+                cand_query = select(Transaction).where(
+                    Transaction.invoice_month == eff_invoice_month,
+                    Transaction.is_forecast == True,
+                    Transaction.cur_parcs == item.cur_parcs,
+                    Transaction.total_parcs == item.total_parcs,
+                    func.abs(Transaction.value - item.value) <= 0.05,
+                )
+                if eff_card_id is not None:
+                    cand_query = cand_query.where(Transaction.card_id == eff_card_id)
+                cand_res = await db.execute(cand_query)
+                for cand in cand_res.scalars().all():
+                    if descriptions_match(cand.description, item.description) and cand not in updated_transactions:
+                        promoted_tx = cand
+                        break
 
-        # Projections for installments (RN01) - Generates previous and/or future missing installments
+        if promoted_tx is not None:
+            old_snapshot = serialize_data(promoted_tx)
+            promoted_tx.dt_lcto = tx_dt
+            promoted_tx.description = item.description
+            promoted_tx.value = item.value
+            if item.owner_id is not None:
+                promoted_tx.owner_id = item.owner_id
+            if eff_card_id is not None:
+                promoted_tx.card_id = eff_card_id
+            if eff_type_id is not None:
+                promoted_tx.type_id = eff_type_id
+            promoted_tx.is_forecast = False
+            promoted_tx.entry_type = getattr(item, "entry_type", "expense") or "expense"
+            promoted_tx.invoice_month = eff_invoice_month or promoted_tx.invoice_month
+            promoted_tx.comment = (
+                f"{tx_comment} [Previsão #{promoted_tx.id} efetivada sem duplicidade]".strip()
+                if tx_comment
+                else f"Previsão #{promoted_tx.id} efetivada via fatura"
+            )
+            await record_audit_log(
+                db=db,
+                action="UPDATE",
+                entity_type="TRANSACTION",
+                entity_id=promoted_tx.id,
+                description=f"Parcela prevista #{promoted_tx.id} ('{promoted_tx.description}') efetivada via fatura sem duplicidade",
+                old_values=old_snapshot,
+                new_values=promoted_tx,
+            )
+            updated_transactions.append(promoted_tx)
+        else:
+            # Create primary transaction for this installment
+            primary_tx = Transaction(
+                dt_lcto=tx_dt,
+                description=item.description,
+                value=item.value,
+                owner_id=item.owner_id,
+                card_id=eff_card_id,
+                type_id=eff_type_id,
+                total_parcs=item.total_parcs,
+                cur_parcs=item.cur_parcs,
+                is_paid=item.is_paid,
+                is_forecast=item.is_forecast,
+                entry_type=getattr(item, "entry_type", "expense") or "expense",
+                invoice_month=eff_invoice_month,
+                comment=tx_comment,
+            )
+            transactions_to_create.append(primary_tx)
+
+        # Projections for installments (RN01) - Generates previous and/or future missing installments with the SAME owner
         project_all = request.project_all_installments is True and getattr(item, "project_installments", True)
         project_future_only = request.project_future_installments and (request.project_all_installments is not True)
 
         if (project_all or project_future_only) and item.total_parcs > 1:
+            ref_month = eff_invoice_month or request.target_month or datetime.now(timezone.utc).strftime("%Y-%m")
             p_range = range(1, item.total_parcs + 1) if project_all else range(item.cur_parcs + 1, item.total_parcs + 1)
             for p in p_range:
                 if p == item.cur_parcs:
@@ -607,33 +810,37 @@ async def confirm_invoice_transactions(
                     else target_dt.strftime("%Y-%m")
                 )
 
-                # Check if this installment already exists in DB for this owner, installment index and month
-                existing_check = await db.execute(
-                    select(Transaction.id).where(
-                        Transaction.owner_id == item.owner_id,
-                        Transaction.cur_parcs == p,
-                        Transaction.total_parcs == item.total_parcs,
-                        Transaction.invoice_month == target_inv_month,
-                        func.abs(Transaction.value - item.value) < 0.01,
-                    )
+                # Check if this installment already exists in DB (matches same cycle, parcel index, value tolerance & description/owner)
+                existing_query = select(Transaction).where(
+                    Transaction.cur_parcs == p,
+                    Transaction.total_parcs == item.total_parcs,
+                    Transaction.invoice_month == target_inv_month,
+                    func.abs(Transaction.value - item.value) <= 0.05,
                 )
-                if existing_check.scalar_one_or_none() is not None:
+                if eff_card_id is not None:
+                    existing_query = existing_query.where(Transaction.card_id == eff_card_id)
+                existing_candidates = (await db.execute(existing_query)).scalars().all()
+                if any(
+                    descriptions_match(c.description, item.description)
+                    or (c.owner_id == item.owner_id and abs(c.value - item.value) < 0.01)
+                    for c in existing_candidates
+                ):
                     continue
 
                 # Check if already generated in current batch
                 already_in_batch = any(
-                    t.owner_id == item.owner_id
-                    and t.cur_parcs == p
+                    t.cur_parcs == p
                     and t.total_parcs == item.total_parcs
                     and t.invoice_month == target_inv_month
-                    and abs(t.value - item.value) < 0.01
+                    and abs(t.value - item.value) <= 0.05
+                    and (descriptions_match(t.description, item.description) or t.owner_id == item.owner_id)
                     for t in transactions_to_create
                 )
                 if already_in_batch:
                     continue
 
                 proj_desc = update_installment_description(item.description, item.cur_parcs, item.total_parcs, p)
-                is_future = target_inv_month >= (request.target_month or "2026-11")
+                is_future = target_inv_month > ref_month
                 proj_comment = (
                     f"{tx_comment} (Parcela {p}/{item.total_parcs})"
                     if tx_comment
@@ -657,20 +864,30 @@ async def confirm_invoice_transactions(
                 transactions_to_create.append(proj_tx)
 
     # Persist batch in SQLite
-    db.add_all(transactions_to_create)
+    if transactions_to_create:
+        db.add_all(transactions_to_create)
     await db.commit()
 
-    for tx in transactions_to_create:
+    all_persisted = updated_transactions + transactions_to_create
+    for tx in all_persisted:
         await db.refresh(tx)
 
-    total_confirmed_amount = round(sum(tx.value for tx in transactions_to_create), 2)
-    pydantic_responses = [TransactionResponse.model_validate(tx) for tx in transactions_to_create]
+    total_confirmed_amount = round(sum(tx.value for tx in all_persisted), 2)
+    pydantic_responses = [TransactionResponse.model_validate(tx) for tx in all_persisted]
+
+    if updated_transactions:
+        msg = (
+            f"{len(transactions_to_create)} transação(ões) criada(s) e "
+            f"{len(updated_transactions)} parcela(s) prevista(s) efetivada(s) sem duplicidade."
+        )
+    else:
+        msg = f"{len(all_persisted)} transações confirmadas e salvas com sucesso."
 
     return InvoiceConfirmResponse(
-        confirmed_count=len(transactions_to_create),
+        confirmed_count=len(all_persisted),
         total_amount=total_confirmed_amount,
         created_transactions=pydantic_responses,
-        message=f"{len(transactions_to_create)} transações confirmadas e salvas com sucesso.",
+        message=msg,
     )
 
 

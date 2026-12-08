@@ -45,7 +45,10 @@ class TransactionBase(BaseModel):
 
 
 class TransactionCreate(TransactionBase):
-    pass
+    replicate_installments: bool = Field(
+        default=False,
+        description="Se True e total_parcs > 1, prolonga automaticamente as parcelas restantes para os próximos meses com o mesmo responsável",
+    )
 
 
 class TransactionUpdate(BaseModel):

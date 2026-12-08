@@ -51,7 +51,12 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
   const [replaceExisting, setReplaceExisting] = useState(false)
   const [extractedData, setExtractedData] = useState<ExtractedInvoiceResponse | null>(null)
   const [editedItems, setEditedItems] = useState<
-    (ExtractedInvoiceItem & { selected: boolean; targetOwnerId: number; targetCategoryId: number })[]
+    (ExtractedInvoiceItem & {
+      selected: boolean
+      targetOwnerId: number
+      targetCategoryId: number
+      duplicateResolution?: 'confirm_forecast' | 'create_new' | 'skip' | null
+    })[]
   >([])
   const [errorMsg, setErrorMsg] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
@@ -180,13 +185,20 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
         }
 
         const isDuplicateItem = Boolean(it.is_duplicate || it.is_duplicate_suspect)
+        const isForecastMatch = it.duplicate_match_type === 'forecast'
 
         return {
           ...it,
           is_duplicate: isDuplicateItem,
           is_duplicate_suspect: isDuplicateItem,
-          // Se for duplicado, vem DESMARCADO por padrão para não importar em duplicidade
-          selected: !isDuplicateItem,
+          // Se casar com uma parcela prevista já projetada, vem pronto para EFETIVAR sem duplicar!
+          // Se for duplicidade já efetivada/lançada, vem DESMARCADO (skip) por padrão perguntando ao usuário.
+          selected: isForecastMatch ? true : !isDuplicateItem,
+          duplicateResolution: (isForecastMatch
+            ? 'confirm_forecast'
+            : isDuplicateItem
+            ? 'skip'
+            : null) as 'confirm_forecast' | 'create_new' | 'skip' | null,
           project_installments: (it.total_installments || 1) > 1,
           entry_type: it.entry_type || 'expense',
           targetOwnerId: matchedOwnerId,
@@ -232,6 +244,8 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
           cur_parcs: item.current_installment,
           total_parcs: item.total_installments,
           project_installments: item.project_installments !== false,
+          matched_transaction_id: item.matched_transaction_id || undefined,
+          duplicate_resolution: item.duplicateResolution || undefined,
           is_paid: false,
           entry_type: item.entry_type || 'expense',
           comment: `Extraído via IA (${extractedData?.bank_or_issuer || 'Cartão'})`,
@@ -607,15 +621,20 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
                 </div>
               </div>
 
-              {/* Duplicate Warning Banner */}
+              {/* Duplicate & Forecast Match Warning Banner */}
               {editedItems.some((i) => i.is_duplicate || i.is_duplicate_suspect) && (
                 <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-2.5 animate-in fade-in duration-200">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <div className="leading-snug">
-                    <span className="font-bold">
-                      {editedItems.filter((i) => i.is_duplicate || i.is_duplicate_suspect).length} lançamento(s) já existente(s) detectado(s):
-                    </span>{' '}
-                    Para blindar seu controle contra cobranças duplicadas, esses títulos foram desmarcados automaticamente. Caso deseje importar algum repetido mesmo assim, marque a caixa <b>"Importar mesmo assim"</b>.
+                  <div className="leading-snug space-y-1">
+                    <span className="font-bold block">
+                      Conferência de Unicidade — {editedItems.filter((i) => i.is_duplicate || i.is_duplicate_suspect).length} correspondência(s) encontrada(s) no banco:
+                    </span>
+                    <span className="block">
+                      • <b>Parcelas Previstas já projetadas:</b> marcadas para <b>Efetivar previsão</b> (atualizam o registro existente sem duplicar, mantendo o responsável). Você pode trocar para <i>Ignorar</i> ou <i>Lançar como novo</i>.
+                    </span>
+                    <span className="block">
+                      • <b>Lançamentos já efetivados:</b> bloqueados (<i>Ignorar</i>) por padrão — confirme na coluna Status somente se for uma compra diferente.
+                    </span>
                   </div>
                 </div>
               )}
@@ -639,11 +658,16 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {editedItems.map((item, index) => {
                         const isDup = Boolean(item.is_duplicate || item.is_duplicate_suspect)
+                        const isForecastMatch = item.duplicate_match_type === 'forecast'
                         return (
                           <tr
                             key={index}
                             className={`transition-colors ${
-                              isDup
+                              isForecastMatch
+                                ? item.selected
+                                  ? 'bg-indigo-50/70 dark:bg-indigo-950/30 border-l-4 border-l-indigo-500'
+                                  : 'bg-slate-50/40 dark:bg-slate-900/40 opacity-60 hover:opacity-100 border-l-4 border-l-indigo-400'
+                                : isDup
                                 ? item.selected
                                   ? 'bg-amber-50/90 dark:bg-amber-950/40 border-l-4 border-l-amber-500'
                                   : 'bg-amber-50/30 dark:bg-amber-950/20 opacity-60 hover:opacity-100 border-l-4 border-l-amber-400'
@@ -652,27 +676,47 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
                                 : 'bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60'
                             }`}
                           >
-                            {/* Checkbox with Duplicate label */}
-                            <td className="py-2.5 px-3 text-center">
-                              {isDup ? (
-                                <label className="inline-flex flex-col items-center gap-0.5 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={item.selected}
-                                    onChange={(e) => {
-                                      const checked = e.target.checked
-                                      setEditedItems((prev) =>
-                                        prev.map((it, idx) =>
-                                          idx === index ? { ...it, selected: checked } : it
-                                        )
+                            {/* Status / Decision Selector for Forecast or Duplicate */}
+                            <td className="py-2.5 px-2 text-center">
+                              {isForecastMatch ? (
+                                <select
+                                  value={item.duplicateResolution || 'confirm_forecast'}
+                                  onChange={(e) => {
+                                    const val = e.target.value as 'confirm_forecast' | 'create_new' | 'skip'
+                                    setEditedItems((prev) =>
+                                      prev.map((it, idx) =>
+                                        idx === index
+                                          ? { ...it, duplicateResolution: val, selected: val !== 'skip' }
+                                          : it
                                       )
-                                    }}
-                                    className="rounded text-amber-600 focus:ring-amber-500 w-4 h-4 cursor-pointer"
-                                  />
-                                  <span className="text-[9px] font-extrabold text-amber-700 dark:text-amber-300 whitespace-nowrap leading-tight">
-                                    {item.selected ? 'Importando' : 'Importar mesmo assim'}
-                                  </span>
-                                </label>
+                                    )
+                                  }}
+                                  className="px-1.5 py-1 text-[10px] font-bold rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-800 text-indigo-800 dark:text-indigo-200 focus:outline-none cursor-pointer max-w-[122px]"
+                                  title="Parcela prevista já existe — confirme se é o mesmo lançamento"
+                                >
+                                  <option value="confirm_forecast">✓ Efetivar previsão</option>
+                                  <option value="skip">✕ Ignorar</option>
+                                  <option value="create_new">+ Lançar separado</option>
+                                </select>
+                              ) : isDup ? (
+                                <select
+                                  value={item.selected ? 'create_new' : 'skip'}
+                                  onChange={(e) => {
+                                    const val = e.target.value as 'create_new' | 'skip'
+                                    setEditedItems((prev) =>
+                                      prev.map((it, idx) =>
+                                        idx === index
+                                          ? { ...it, duplicateResolution: val, selected: val === 'create_new' }
+                                          : it
+                                      )
+                                    )
+                                  }}
+                                  className="px-1.5 py-1 text-[10px] font-bold rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-800 text-amber-800 dark:text-amber-200 focus:outline-none cursor-pointer max-w-[122px]"
+                                  title="Possível lançamento repetido — confirme se é outro lançamento"
+                                >
+                                  <option value="skip">✕ Ignorar (Igual)</option>
+                                  <option value="create_new">+ É outro (Importar)</option>
+                                </select>
                               ) : (
                                 <input
                                   type="checkbox"
@@ -712,14 +756,24 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
                                   <span className="truncate" title={item.description}>
                                     {item.description}
                                   </span>
-                                  {isDup && (
+                                  {isForecastMatch ? (
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-indigo-500/20 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30 whitespace-nowrap">
+                                      🔄 Previsão Existente
+                                    </span>
+                                  ) : isDup ? (
                                     <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/30 whitespace-nowrap">
                                       ⚠️ Já Importado
                                     </span>
-                                  )}
+                                  ) : null}
                                 </div>
                                 {isDup && item.duplicate_reason && (
-                                  <span className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5 leading-tight block">
+                                  <span
+                                    className={`text-[10px] mt-0.5 leading-tight block ${
+                                      isForecastMatch
+                                        ? 'text-indigo-600 dark:text-indigo-400'
+                                        : 'text-amber-600 dark:text-amber-400'
+                                    }`}
+                                  >
                                     {item.duplicate_reason}
                                   </span>
                                 )}

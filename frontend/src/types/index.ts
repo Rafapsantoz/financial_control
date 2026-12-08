@@ -37,6 +37,7 @@ export interface Transaction {
   entry_type?: 'expense' | 'income'
   invoice_month?: string | null
   comment?: string | null
+  replicate_installments?: boolean
   created_at: string
   updated_at?: string | null
 }
@@ -86,6 +87,8 @@ export interface ExtractedInvoiceItem {
   is_duplicate?: boolean
   is_duplicate_suspect?: boolean
   duplicate_reason?: string | null
+  matched_transaction_id?: number | null
+  duplicate_match_type?: 'forecast' | 'exact' | 'batch' | null
   entry_type?: 'expense' | 'income'
   project_installments?: boolean
 }
@@ -120,6 +123,8 @@ export interface InvoiceConfirmItem {
   invoice_month?: string | null
   comment?: string | null
   project_installments?: boolean
+  matched_transaction_id?: number | null
+  duplicate_resolution?: 'confirm_forecast' | 'create_new' | 'skip' | null
 }
 
 export interface InvoiceConfirmRequest {
