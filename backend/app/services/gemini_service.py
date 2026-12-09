@@ -134,8 +134,16 @@ def assign_heuristic_owner(
             if norm_name in norm_sugg or norm_sugg in norm_name:
                 return owner_obj.name, owner_obj.id
 
-    # 2. Lexical keyword rules on description
+    # 2. Match owner name token directly inside description (e.g. 'RENATABORGESPEREI' -> 'Tia Renata')
     norm_desc = normalize_text(description)
+    for norm_name, owner_obj in owners_by_norm_name.items():
+        if norm_name == "RAFAEL":
+            continue
+        tokens = [t for t in re.split(r"\s+", norm_name) if len(t) >= 4]
+        if any(tok in norm_desc for tok in tokens):
+            return owner_obj.name, owner_obj.id
+
+    # 3. Lexical keyword rules on description
     target_name = None
 
     if "DROGARIA" in norm_desc or "FARMACIA" in norm_desc:
