@@ -245,6 +245,7 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
           total_parcs: item.total_installments,
           project_installments: item.project_installments !== false,
           matched_transaction_id: item.matched_transaction_id || undefined,
+          matched_transaction_ids: item.matched_transaction_ids?.length ? item.matched_transaction_ids : undefined,
           duplicate_resolution: item.duplicateResolution || undefined,
           is_paid: false,
           entry_type: item.entry_type || 'expense',
@@ -758,11 +759,15 @@ export const InvoiceUploaderModal: React.FC<InvoiceUploaderModalProps> = ({
                                   </span>
                                   {isForecastMatch ? (
                                     <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-indigo-500/20 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30 whitespace-nowrap">
-                                      🔄 Previsão Existente
+                                      {(item.matched_transaction_ids?.length || 0) >= 2
+                                        ? `🔄 Rateio Previsto (${item.matched_transaction_ids!.length} fatias)`
+                                        : '🔄 Previsão Existente'}
                                     </span>
                                   ) : isDup ? (
                                     <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/30 whitespace-nowrap">
-                                      ⚠️ Já Importado
+                                      {(item.matched_transaction_ids?.length || 0) >= 2
+                                        ? `⚠️ Rateio Já Lançado (${item.matched_transaction_ids!.length} fatias)`
+                                        : '⚠️ Já Importado'}
                                     </span>
                                   ) : null}
                                 </div>

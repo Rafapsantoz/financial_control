@@ -88,6 +88,7 @@ export interface ExtractedInvoiceItem {
   is_duplicate_suspect?: boolean
   duplicate_reason?: string | null
   matched_transaction_id?: number | null
+  matched_transaction_ids?: number[]
   duplicate_match_type?: 'forecast' | 'exact' | 'batch' | null
   entry_type?: 'expense' | 'income'
   project_installments?: boolean
@@ -124,6 +125,7 @@ export interface InvoiceConfirmItem {
   comment?: string | null
   project_installments?: boolean
   matched_transaction_id?: number | null
+  matched_transaction_ids?: number[]
   duplicate_resolution?: 'confirm_forecast' | 'create_new' | 'skip' | null
 }
 

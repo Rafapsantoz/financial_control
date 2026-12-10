@@ -23,6 +23,7 @@ class ExtractedInvoiceItem(BaseModel):
     is_duplicate_suspect: bool = Field(default=False, description="Alias para indicar suspeita de duplicata")
     duplicate_reason: Optional[str] = Field(default=None, description="Motivo ou dados do lançamento existente que causou o aviso")
     matched_transaction_id: Optional[int] = Field(default=None, description="ID da transação existente no banco que originou o alerta (previsão ou duplicidade)")
+    matched_transaction_ids: List[int] = Field(default_factory=list, description="IDs de todas as fatias vinculadas quando o lançamento já existe rateado (split)")
     duplicate_match_type: Optional[str] = Field(default=None, description="'forecast' (parcela prevista já projetada), 'exact' (já lançado efetivo), ou 'batch' (duplicado no mesmo lote)")
     entry_type: str = Field(default="expense", description="'expense' (Despesa) ou 'income' (Receita)")
     project_installments: bool = Field(default=True, description="Flag padrão marcada para replicar parcelas anteriores e futuras")
@@ -72,6 +73,7 @@ class InvoiceConfirmItem(BaseModel):
     entry_type: str = Field(default="expense", description="'expense' (Despesa) ou 'income' (Receita)")
     project_installments: bool = Field(default=True, description="Se True e total_parcs > 1, gera automaticamente parcelas anteriores e futuras não existentes")
     matched_transaction_id: Optional[int] = Field(default=None, description="ID da transação prevista/existente vinculada para efetivação sem duplicar")
+    matched_transaction_ids: List[int] = Field(default_factory=list, description="IDs das fatias rateadas previstas para efetivação conjunta sem duplicar")
     duplicate_resolution: Optional[str] = Field(default=None, description="Decisão do usuário: 'confirm_forecast' (efetiva previsão existente), 'create_new' (força novo lançamento), 'skip' (ignora)")
 
     @field_validator("description", mode="after")

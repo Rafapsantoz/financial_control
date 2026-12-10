@@ -270,7 +270,43 @@ def match_category(
     return "Outros", (fallback_cat.id if fallback_cat else None)
 
 
-async def find_matching_existing_transaction(
+def _match_split_group(
+    candidates: List[Transaction],
+    target_value: float,
+    description: str,
+) -> List[Transaction]:
+    """
+    Detects when an invoice line (e.g., R$ 140,00) is already represented in the DB
+    as a split/rateio across 2+ transactions (e.g., Irmã R$ 70,00 + Rafael R$ 70,00).
+    Returns the matching slice list if their sum equals `target_value` within R$ 0.05.
+    """
+    desc_matches = [t for t in candidates if descriptions_match(t.description, description)]
+    if len(desc_matches) < 2:
+        return []
+
+    # First check forecast-only group (preferred for promoting projected splits)
+    forecast_matches = [t for t in desc_matches if t.is_forecast]
+    if len(forecast_matches) >= 2:
+        fc_sum = round(sum(float(t.value) for t in forecast_matches), 2)
+        if abs(fc_sum - target_value) <= 0.05:
+            return forecast_matches
+
+    # Then check effective-only group (already split and effective)
+    eff_matches = [t for t in desc_matches if not t.is_forecast]
+    if len(eff_matches) >= 2:
+        eff_sum = round(sum(float(t.value) for t in eff_matches), 2)
+        if abs(eff_sum - target_value) <= 0.05:
+            return eff_matches
+
+    # Finally check combined group (e.g., partially promoted split)
+    all_sum = round(sum(float(t.value) for t in desc_matches), 2)
+    if abs(all_sum - target_value) <= 0.05:
+        return desc_matches
+
+    return []
+
+
+async def find_matching_existing_transactions(
     db: AsyncSession,
     purchase_date: str,
     amount: float,
@@ -279,15 +315,16 @@ async def find_matching_existing_transaction(
     target_month: Optional[str] = None,
     cur_parcs: int = 1,
     total_parcs: int = 1,
-) -> Tuple[Optional[Transaction], Optional[str], Optional[str]]:
+) -> Tuple[List[Transaction], Optional[str], Optional[str]]:
     """
-    Smart Uniqueness & Duplicate Check (RN02 Enhanced):
-    Detects BOTH:
-      1. Projected/forecast installments already created for `target_month` (even if the PDF prints
-         the original purchase date or has R$ 0.01-0.05 rounding differences, or updated 'PARC02/03').
-      2. Already-effective transactions in the same billing month or exact purchase date.
+    Smart Uniqueness & Duplicate Check (RN02 Enhanced + Split/Rateio Aware):
+    Detects:
+      1. Single projected/forecast installments already created for `target_month` (even if the PDF
+         prints the original purchase date or has R$ 0.01-0.05 rounding differences, or 'PARC02/03').
+      2. Split/rateado groups in `target_month` (e.g., Irmã R$ 70 + Rafael R$ 70 == Fatura R$ 140).
+      3. Already-effective transactions in the same billing month or exact purchase date.
 
-    Returns (matched_tx, match_type, reason_message) where match_type is 'forecast', 'exact', or None.
+    Returns (matched_txs, match_type, reason_message) where match_type is 'forecast', 'exact', or None.
     """
     target_value = round(abs(float(amount)), 2)
 
@@ -303,7 +340,7 @@ async def find_matching_existing_transaction(
     if target_month and re.match(r"^\d{4}-(0[1-9]|1[0-2])$", target_month.strip()):
         eff_target_month = target_month.strip()
 
-    # Strategy A: Match inside the target billing cycle (`invoice_month`), essential for projected installments!
+    # Strategy A: Match inside the target billing cycle (`invoice_month`), essential for projected & split installments!
     if eff_target_month:
         month_query = select(Transaction).where(Transaction.invoice_month == eff_target_month)
         if card_id is not None:
@@ -311,40 +348,81 @@ async def find_matching_existing_transaction(
         month_res = await db.execute(month_query)
         month_txs = month_res.scalars().all()
 
-        # Pass A1: Installment match (handles forecast promotion & already-imported installments)
+        # Pass A1: Installment match (single row first, then split/rateio group!)
         if total_parcs > 1:
+            same_parc_txs = [
+                tx for tx in month_txs
+                if tx.total_parcs == total_parcs and tx.cur_parcs == cur_parcs
+            ]
             # Prefer forecast match first if both exist, else exact
-            for tx in sorted(month_txs, key=lambda t: (not t.is_forecast, t.id)):
-                if tx.total_parcs == total_parcs and tx.cur_parcs == cur_parcs:
-                    if abs(round(tx.value, 2) - target_value) <= 0.05 and descriptions_match(tx.description, description):
-                        owner_label = tx.owner.name if tx.owner else "Sem responsável"
-                        if tx.is_forecast:
-                            return (
-                                tx,
-                                "forecast",
-                                f"Parcela {cur_parcs}/{total_parcs} já prevista neste mês (ID #{tx.id} • {owner_label} • R$ {tx.value:.2f}). É o mesmo lançamento?",
-                            )
+            for tx in sorted(same_parc_txs, key=lambda t: (not t.is_forecast, t.id)):
+                if abs(round(tx.value, 2) - target_value) <= 0.05 and descriptions_match(tx.description, description):
+                    owner_label = tx.owner.name if tx.owner else "Sem responsável"
+                    if tx.is_forecast:
                         return (
-                            tx,
-                            "exact",
-                            f"Parcela {cur_parcs}/{total_parcs} já lançada neste mês (ID #{tx.id} • {owner_label} • R$ {tx.value:.2f}).",
+                            [tx],
+                            "forecast",
+                            f"Parcela {cur_parcs}/{total_parcs} já prevista neste mês (ID #{tx.id} • {owner_label} • R$ {tx.value:.2f}). É o mesmo lançamento?",
                         )
+                    return (
+                        [tx],
+                        "exact",
+                        f"Parcela {cur_parcs}/{total_parcs} já lançada neste mês (ID #{tx.id} • {owner_label} • R$ {tx.value:.2f}).",
+                    )
 
-        # Pass A2: Single-payment match in same month + same purchase day
+            # Check Split/Rateio Group (e.g. Irmã R$ 70 + Rafael R$ 70 = R$ 140)
+            split_group = _match_split_group(same_parc_txs, target_value, description)
+            if split_group:
+                breakdown = " + ".join(
+                    f"{t.owner.name if t.owner else 'Sem dono'} R$ {t.value:.2f}"
+                    for t in split_group
+                )
+                group_sum = round(sum(float(t.value) for t in split_group), 2)
+                if any(t.is_forecast for t in split_group):
+                    return (
+                        split_group,
+                        "forecast",
+                        f"Rateio da parcela {cur_parcs}/{total_parcs} já previsto ({breakdown} = R$ {group_sum:.2f}). Confirme para efetivar todas as fatias sem duplicar!",
+                    )
+                return (
+                    split_group,
+                    "exact",
+                    f"Rateio da parcela {cur_parcs}/{total_parcs} já lançado neste mês ({breakdown} = R$ {group_sum:.2f}).",
+                )
+
+        # Pass A2: Single-payment match in same month + same purchase day (single row or split group)
         if parsed_date and total_parcs == 1:
             y, m, d = parsed_date
-            for tx in month_txs:
-                if tx.total_parcs == 1 and abs(round(tx.value, 2) - target_value) < 0.01:
-                    if tx.dt_lcto and (tx.dt_lcto.year, tx.dt_lcto.month, tx.dt_lcto.day) == (y, m, d):
-                        if descriptions_match(tx.description, description):
-                            owner_label = tx.owner.name if tx.owner else "Sem responsável"
-                            dt_str = tx.dt_lcto.strftime("%d/%m/%Y")
-                            mtype = "forecast" if tx.is_forecast else "exact"
-                            return (
-                                tx,
-                                mtype,
-                                f"Já cadastrado no sistema (ID #{tx.id} em {dt_str} • {owner_label} • R$ {tx.value:.2f})",
-                            )
+            same_day_single = [
+                tx for tx in month_txs
+                if tx.total_parcs == 1
+                and tx.dt_lcto
+                and (tx.dt_lcto.year, tx.dt_lcto.month, tx.dt_lcto.day) == (y, m, d)
+            ]
+            for tx in same_day_single:
+                if abs(round(tx.value, 2) - target_value) < 0.01 and descriptions_match(tx.description, description):
+                    owner_label = tx.owner.name if tx.owner else "Sem responsável"
+                    dt_str = tx.dt_lcto.strftime("%d/%m/%Y")
+                    mtype = "forecast" if tx.is_forecast else "exact"
+                    return (
+                        [tx],
+                        mtype,
+                        f"Já cadastrado no sistema (ID #{tx.id} em {dt_str} • {owner_label} • R$ {tx.value:.2f})",
+                    )
+
+            split_group = _match_split_group(same_day_single, target_value, description)
+            if split_group:
+                breakdown = " + ".join(
+                    f"{t.owner.name if t.owner else 'Sem dono'} R$ {t.value:.2f}"
+                    for t in split_group
+                )
+                group_sum = round(sum(float(t.value) for t in split_group), 2)
+                mtype = "forecast" if any(t.is_forecast for t in split_group) else "exact"
+                return (
+                    split_group,
+                    mtype,
+                    f"Lançamento rateado já cadastrado ({breakdown} = R$ {group_sum:.2f}).",
+                )
 
     # Strategy B: Exact purchase date match (RN02 baseline fallback)
     if parsed_date:
@@ -362,21 +440,60 @@ async def find_matching_existing_transaction(
         result = await db.execute(query)
         existing_transactions = result.scalars().all()
 
-        for tx in existing_transactions:
-            # Do NOT confuse parcel 2/3 on the original purchase date with parcel 1/3 from a prior month!
-            if total_parcs > 1 and tx.total_parcs == total_parcs and tx.cur_parcs != cur_parcs:
-                continue
-            if abs(round(tx.value, 2) - target_value) < 0.01:
-                if descriptions_match(tx.description, description):
-                    dt_str = tx.dt_lcto.strftime("%d/%m/%Y") if tx.dt_lcto else (tx.invoice_month or "")
-                    mtype = "forecast" if tx.is_forecast else "exact"
-                    return (
-                        tx,
-                        mtype,
-                        f"Já cadastrado no sistema (ID #{tx.id} em {dt_str} - R$ {tx.value:.2f})",
-                    )
+        filtered_txs = [
+            tx for tx in existing_transactions
+            if not (total_parcs > 1 and tx.total_parcs == total_parcs and tx.cur_parcs != cur_parcs)
+        ]
 
-    return None, None, None
+        for tx in filtered_txs:
+            if abs(round(tx.value, 2) - target_value) < 0.01 and descriptions_match(tx.description, description):
+                dt_str = tx.dt_lcto.strftime("%d/%m/%Y") if tx.dt_lcto else (tx.invoice_month or "")
+                mtype = "forecast" if tx.is_forecast else "exact"
+                return (
+                    [tx],
+                    mtype,
+                    f"Já cadastrado no sistema (ID #{tx.id} em {dt_str} - R$ {tx.value:.2f})",
+                )
+
+        split_group = _match_split_group(filtered_txs, target_value, description)
+        if split_group:
+            breakdown = " + ".join(
+                f"{t.owner.name if t.owner else 'Sem dono'} R$ {t.value:.2f}"
+                for t in split_group
+            )
+            group_sum = round(sum(float(t.value) for t in split_group), 2)
+            mtype = "forecast" if any(t.is_forecast for t in split_group) else "exact"
+            return (
+                split_group,
+                mtype,
+                f"Lançamento rateado já cadastrado ({breakdown} = R$ {group_sum:.2f}).",
+            )
+
+    return [], None, None
+
+
+async def find_matching_existing_transaction(
+    db: AsyncSession,
+    purchase_date: str,
+    amount: float,
+    description: str,
+    card_id: Optional[int] = None,
+    target_month: Optional[str] = None,
+    cur_parcs: int = 1,
+    total_parcs: int = 1,
+) -> Tuple[Optional[Transaction], Optional[str], Optional[str]]:
+    """Backwards-compatible single-transaction wrapper over `find_matching_existing_transactions`."""
+    matched_txs, mtype, reason = await find_matching_existing_transactions(
+        db=db,
+        purchase_date=purchase_date,
+        amount=amount,
+        description=description,
+        card_id=card_id,
+        target_month=target_month,
+        cur_parcs=cur_parcs,
+        total_parcs=total_parcs,
+    )
+    return (matched_txs[0] if matched_txs else None), mtype, reason
 
 
 async def check_duplicate_transaction(
@@ -593,8 +710,8 @@ async def extract_invoice_from_pdf(
         # Card association
         item.card_id = resolved_card_id
 
-        # Duplicate & projected-installment check (RN02 Enhanced)
-        matched_tx, match_type, dup_reason = await find_matching_existing_transaction(
+        # Duplicate & projected-installment check (RN02 Enhanced + Split/Rateio Aware)
+        matched_txs, match_type, dup_reason = await find_matching_existing_transactions(
             db=db,
             purchase_date=item.purchase_date,
             amount=item.amount,
@@ -604,11 +721,12 @@ async def extract_invoice_from_pdf(
             cur_parcs=item.current_installment,
             total_parcs=item.total_installments,
         )
+        matched_tx = matched_txs[0] if matched_txs else None
         is_dup = matched_tx is not None
 
         # Preserve owner & category from an existing projected/matched installment so manual owner assignments are never lost!
         if matched_tx is not None:
-            if matched_tx.owner_id is not None:
+            if len(matched_txs) == 1 and matched_tx.owner_id is not None:
                 item.owner_id = matched_tx.owner_id
                 if matched_tx.owner:
                     item.suggested_owner = matched_tx.owner.name
@@ -630,6 +748,7 @@ async def extract_invoice_from_pdf(
         item.is_duplicate_suspect = is_dup
         item.duplicate_reason = dup_reason
         item.matched_transaction_id = matched_tx.id if matched_tx else None
+        item.matched_transaction_ids = [t.id for t in matched_txs]
         item.duplicate_match_type = match_type
 
     # 5. Consolidate total invoice amount
@@ -726,61 +845,78 @@ async def confirm_invoice_transactions(
         tx_dt = item.dt_lcto
         tx_comment = item.comment
 
-        # Anti-duplication / Forecast Promotion Check:
-        # If an existing projected forecast matches this installment in the target month (unless user explicitly chose 'create_new'),
-        # promote/update the forecast row (`is_forecast = False`) instead of inserting a duplicate!
-        promoted_tx: Optional[Transaction] = None
+        # Anti-duplication / Forecast Promotion Check (Single OR Split/Rateio Group!):
+        # If an existing projected forecast (or split group summing to item.value) matches this installment
+        # in the target month (unless user explicitly chose 'create_new'), promote/update the forecast row(s)
+        # (`is_forecast = False`) instead of inserting a duplicate!
+        promoted_txs: List[Transaction] = []
         if resolution != "create_new":
+            matched_ids = list(getattr(item, "matched_transaction_ids", None) or [])
             matched_id = getattr(item, "matched_transaction_id", None)
-            if resolution == "confirm_forecast" and matched_id:
-                candidate = await db.get(Transaction, matched_id)
-                if candidate is not None:
-                    promoted_tx = candidate
+            if not matched_ids and matched_id:
+                matched_ids = [matched_id]
+
+            if resolution == "confirm_forecast" and matched_ids:
+                for mid in matched_ids:
+                    candidate = await db.get(Transaction, mid)
+                    if candidate is not None and candidate not in updated_transactions:
+                        promoted_txs.append(candidate)
             elif item.total_parcs > 1 and eff_invoice_month:
                 cand_query = select(Transaction).where(
                     Transaction.invoice_month == eff_invoice_month,
                     Transaction.is_forecast == True,
                     Transaction.cur_parcs == item.cur_parcs,
                     Transaction.total_parcs == item.total_parcs,
-                    func.abs(Transaction.value - item.value) <= 0.05,
                 )
                 if eff_card_id is not None:
                     cand_query = cand_query.where(Transaction.card_id == eff_card_id)
-                cand_res = await db.execute(cand_query)
-                for cand in cand_res.scalars().all():
-                    if descriptions_match(cand.description, item.description) and cand not in updated_transactions:
-                        promoted_tx = cand
+                all_fc_cands = [
+                    c for c in (await db.execute(cand_query)).scalars().all()
+                    if c not in updated_transactions
+                ]
+                # 1) Single-row match
+                for cand in all_fc_cands:
+                    if abs(round(cand.value, 2) - item.value) <= 0.05 and descriptions_match(cand.description, item.description):
+                        promoted_txs = [cand]
                         break
+                # 2) Split/Rateio group match (e.g. Irmã R$ 70 + Rafael R$ 70 == R$ 140)
+                if not promoted_txs:
+                    promoted_txs = _match_split_group(all_fc_cands, item.value, item.description)
 
-        if promoted_tx is not None:
-            old_snapshot = serialize_data(promoted_tx)
-            promoted_tx.dt_lcto = tx_dt
-            promoted_tx.description = item.description
-            promoted_tx.value = item.value
-            if item.owner_id is not None:
-                promoted_tx.owner_id = item.owner_id
-            if eff_card_id is not None:
-                promoted_tx.card_id = eff_card_id
-            if eff_type_id is not None:
-                promoted_tx.type_id = eff_type_id
-            promoted_tx.is_forecast = False
-            promoted_tx.entry_type = getattr(item, "entry_type", "expense") or "expense"
-            promoted_tx.invoice_month = eff_invoice_month or promoted_tx.invoice_month
-            promoted_tx.comment = (
-                f"{tx_comment} [Previsão #{promoted_tx.id} efetivada sem duplicidade]".strip()
-                if tx_comment
-                else f"Previsão #{promoted_tx.id} efetivada via fatura"
-            )
-            await record_audit_log(
-                db=db,
-                action="UPDATE",
-                entity_type="TRANSACTION",
-                entity_id=promoted_tx.id,
-                description=f"Parcela prevista #{promoted_tx.id} ('{promoted_tx.description}') efetivada via fatura sem duplicidade",
-                old_values=old_snapshot,
-                new_values=promoted_tx,
-            )
-            updated_transactions.append(promoted_tx)
+        if promoted_txs:
+            is_split_group = len(promoted_txs) >= 2
+            for p_tx in promoted_txs:
+                old_snapshot = serialize_data(p_tx)
+                p_tx.dt_lcto = tx_dt
+                p_tx.description = item.description
+                # For a split group, PRESERVE each slice's individual value and owner_id!
+                if not is_split_group:
+                    p_tx.value = item.value
+                    if item.owner_id is not None:
+                        p_tx.owner_id = item.owner_id
+                if eff_card_id is not None:
+                    p_tx.card_id = eff_card_id
+                if eff_type_id is not None and not is_split_group:
+                    p_tx.type_id = eff_type_id
+                p_tx.is_forecast = False
+                p_tx.entry_type = getattr(item, "entry_type", "expense") or "expense"
+                p_tx.invoice_month = eff_invoice_month or p_tx.invoice_month
+                tag = f"Rateio previsto #{p_tx.id} efetivado sem duplicidade" if is_split_group else f"Previsão #{p_tx.id} efetivada sem duplicidade"
+                p_tx.comment = (
+                    f"{tx_comment} [{tag}]".strip()
+                    if tx_comment
+                    else tag
+                )
+                await record_audit_log(
+                    db=db,
+                    action="UPDATE",
+                    entity_type="TRANSACTION",
+                    entity_id=p_tx.id,
+                    description=f"{'Fatia rateada prevista' if is_split_group else 'Parcela prevista'} #{p_tx.id} ('{p_tx.description}') efetivada via fatura sem duplicidade",
+                    old_values=old_snapshot,
+                    new_values=p_tx,
+                )
+                updated_transactions.append(p_tx)
         else:
             # Create primary transaction for this installment
             primary_tx = Transaction(
@@ -818,21 +954,22 @@ async def confirm_invoice_transactions(
                     else target_dt.strftime("%Y-%m")
                 )
 
-                # Check if this installment already exists in DB (matches same cycle, parcel index, value tolerance & description/owner)
+                # Check if this installment already exists in DB (single row OR split/rateio group summing to item.value!)
                 existing_query = select(Transaction).where(
                     Transaction.cur_parcs == p,
                     Transaction.total_parcs == item.total_parcs,
                     Transaction.invoice_month == target_inv_month,
-                    func.abs(Transaction.value - item.value) <= 0.05,
                 )
                 if eff_card_id is not None:
                     existing_query = existing_query.where(Transaction.card_id == eff_card_id)
                 existing_candidates = (await db.execute(existing_query)).scalars().all()
-                if any(
-                    descriptions_match(c.description, item.description)
-                    or (c.owner_id == item.owner_id and abs(c.value - item.value) < 0.01)
+                has_single_match = any(
+                    abs(c.value - item.value) <= 0.05
+                    and (descriptions_match(c.description, item.description) or (c.owner_id == item.owner_id and abs(c.value - item.value) < 0.01))
                     for c in existing_candidates
-                ):
+                )
+                has_split_match = bool(_match_split_group(existing_candidates, item.value, item.description))
+                if has_single_match or has_split_match:
                     continue
 
                 # Check if already generated in current batch
