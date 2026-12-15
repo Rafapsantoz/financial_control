@@ -113,3 +113,13 @@ class TransactionSplitRequest(BaseModel):
 class ReplicateInstallmentsRequest(BaseModel):
     generate_future: bool = Field(default=True, description="Se True, gera parcelas para os meses subsequentes")
     generate_past: bool = Field(default=False, description="Se True, gera parcelas para os meses anteriores")
+
+
+class PartialSettleRequest(BaseModel):
+    paid_amount: float = Field(..., gt=0.0, description="Valor pago parcialmente em R$")
+
+
+class SettleByCardRequest(BaseModel):
+    card_id: int = Field(..., description="ID do cartão a ter todas as contas quitadas")
+    month: str = Field(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$", description="Mês da fatura (YYYY-MM)")
+    include_forecasts: bool = Field(default=False, description="Se True, inclui também lançamentos previstos")

@@ -14,12 +14,17 @@ import {
   Trash2,
   X,
   CreditCard,
+  DollarSign,
   User,
   Users,
 } from 'lucide-react'
 import { Card, Category, Owner, Transaction } from '../../types'
 import { formatCurrency, formatDate } from '../../lib/formatters'
-import { exportTransactionsExcel } from '../../lib/api'
+import {
+  exportTransactionsExcel,
+  partialSettleTransaction,
+  settleTransactionsByCard,
+} from '../../lib/api'
 
 interface TransactionTableProps {
   transactions: Transaction[]
@@ -36,6 +41,7 @@ interface TransactionTableProps {
   onTogglePaid: (id: number) => void
   onDeleteTransaction: (id: number) => void
   onEditTransaction: (tx: Transaction) => void
+  onRefresh?: () => Promise<void> | void
   isUpdatingId?: number | null
 }
 
@@ -80,6 +86,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
   onTogglePaid,
   onDeleteTransaction,
   onEditTransaction,
+  onRefresh,
   isUpdatingId,
 }) => {
   const [searchTerm, setSearchTerm] = useState('')
@@ -88,6 +95,76 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
   const [isExporting, setIsExporting] = useState(false)
   const [currentPage, setCurrentPage] = useState(1)
   const [pageSize, setPageSize] = useState<number>(15)
+
+  // Partial Settle Modal State
+  const [partialTx, setPartialTx] = useState<Transaction | null>(null)
+  const [partialAmount, setPartialAmount] = useState('')
+  const [isSettlingPartial, setIsSettlingPartial] = useState(false)
+  const [partialError, setPartialError] = useState('')
+
+  // Settle By Card Modal State
+  const [isCardSettleOpen, setIsCardSettleOpen] = useState(false)
+  const [settleCardId, setSettleCardId] = useState<number>(cards[0]?.id || 0)
+  const [includeForecastsCard, setIncludeForecastsCard] = useState(false)
+  const [isSettlingCard, setIsSettlingCard] = useState(false)
+  const [cardSettleError, setCardSettleError] = useState('')
+
+  const handleOpenPartialSettle = (tx: Transaction) => {
+    setPartialTx(tx)
+    setPartialAmount('')
+    setPartialError('')
+  }
+
+  const handleConfirmPartialSettle = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!partialTx) return
+    const val = parseFloat(partialAmount.replace(',', '.'))
+    if (isNaN(val) || val <= 0) {
+      setPartialError('Informe um valor pago maior que zero.')
+      return
+    }
+    try {
+      setIsSettlingPartial(true)
+      setPartialError('')
+      await partialSettleTransaction(partialTx.id, val)
+      setPartialTx(null)
+      if (onRefresh) await onRefresh()
+    } catch (err: any) {
+      setPartialError(err.message || 'Erro ao quitar parcialmente.')
+    } finally {
+      setIsSettlingPartial(false)
+    }
+  }
+
+  const handleOpenCardSettle = () => {
+    setSettleCardId(cards[0]?.id || 0)
+    setIncludeForecastsCard(false)
+    setCardSettleError('')
+    setIsCardSettleOpen(true)
+  }
+
+  const handleConfirmCardSettle = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!settleCardId || !currentMonth) {
+      setCardSettleError('Selecione um cartão e um mês válido.')
+      return
+    }
+    try {
+      setIsSettlingCard(true)
+      setCardSettleError('')
+      await settleTransactionsByCard({
+        card_id: settleCardId,
+        month: currentMonth,
+        include_forecasts: includeForecastsCard,
+      })
+      setIsCardSettleOpen(false)
+      if (onRefresh) await onRefresh()
+    } catch (err: any) {
+      setCardSettleError(err.message || 'Erro ao quitar contas do cartão.')
+    } finally {
+      setIsSettlingCard(false)
+    }
+  }
 
   const statusFilter = statusFilterProp ?? internalStatusFilter
   const setStatusFilter = onStatusFilterChangeProp ?? setInternalStatusFilter
@@ -352,6 +429,19 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
             </button>
           </div>
 
+          {/* Quitar todas as contas de 1 cartão */}
+          {cards.length > 0 && currentMonth && (
+            <button
+              type="button"
+              onClick={handleOpenCardSettle}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-bold text-xs bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs shadow-indigo-600/25 transition-all cursor-pointer active:scale-95"
+              title="Quitar todas as contas pendentes de um cartão neste mês"
+            >
+              <CreditCard className="w-3.5 h-3.5 text-indigo-100" />
+              <span>Quitar Cartão</span>
+            </button>
+          )}
+
           {/* Export XLS / Excel Button */}
           <button
             type="button"
@@ -534,9 +624,18 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
                       )}
                     </td>
 
-                    {/* Actions: Edit & Delete */}
+                    {/* Actions: Partial Settle, Edit & Delete */}
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1">
+                        {!tx.is_paid && (
+                          <button
+                            onClick={() => handleOpenPartialSettle(tx)}
+                            title="Quitar parcialmente esta conta"
+                            className="p-1.5 text-slate-400 dark:text-slate-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 rounded-lg transition-colors cursor-pointer"
+                          >
+                            <DollarSign className="w-4 h-4" />
+                          </button>
+                        )}
                         <button
                           onClick={() => onEditTransaction(tx)}
                           title="Editar lançamento"
@@ -657,6 +756,185 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
           )}
         </div>
       </div>
+
+      {/* MODAL: QUITAR PARCIALMENTE UMA CONTA */}
+      {partialTx && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-800 w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-900/60">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                  <DollarSign className="w-4 h-4" />
+                </div>
+                <h3 className="font-bold text-slate-900 dark:text-slate-100 text-sm">
+                  Quitar Parcialmente
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPartialTx(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmPartialSettle} className="p-5 space-y-4 text-xs">
+              {partialError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 font-medium">
+                  {partialError}
+                </div>
+              )}
+
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 space-y-1">
+                <p className="font-bold text-slate-900 dark:text-slate-100 text-sm truncate">
+                  {partialTx.description}
+                </p>
+                <p className="text-slate-500 dark:text-slate-400">
+                  Valor total pendente: <strong className="text-slate-900 dark:text-slate-100">{formatCurrency(partialTx.value)}</strong>
+                </p>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Quanto você está pagando agora? (R$) *
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={partialTx.value}
+                  required
+                  autoFocus
+                  placeholder="Ex: 100.00"
+                  value={partialAmount}
+                  onChange={(e) => setPartialAmount(e.target.value)}
+                  className="w-full px-3.5 py-2 text-sm font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none text-slate-900 dark:text-slate-100"
+                />
+                {(() => {
+                  const pVal = parseFloat(partialAmount.replace(',', '.'))
+                  if (!isNaN(pVal) && pVal > 0 && pVal < partialTx.value) {
+                    const rem = Math.max(0, partialTx.value - pVal)
+                    return (
+                      <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300 font-medium">
+                        Ficará quitado <b>{formatCurrency(pVal)}</b> e será mantido <b>{formatCurrency(rem)}</b> como pendente.
+                      </p>
+                    )
+                  }
+                  return null
+                })()}
+              </div>
+
+              <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPartialTx(null)}
+                  disabled={isSettlingPartial}
+                  className="px-4 py-2 font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSettlingPartial}
+                  className="px-4 py-2 font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isSettlingPartial ? 'Quitando...' : 'Confirmar Quitação'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: QUITAR TODAS AS CONTAS DE 1 CARTÃO */}
+      {isCardSettleOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-800 w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-900/60">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-lg bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                  <CreditCard className="w-4 h-4" />
+                </div>
+                <h3 className="font-bold text-slate-900 dark:text-slate-100 text-sm">
+                  Quitar Todas as Contas de 1 Cartão
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsCardSettleOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmCardSettle} className="p-5 space-y-4 text-xs">
+              {cardSettleError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 font-medium">
+                  {cardSettleError}
+                </div>
+              )}
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Selecione o Cartão *
+                </label>
+                <select
+                  value={settleCardId}
+                  onChange={(e) => setSettleCardId(Number(e.target.value))}
+                  className="w-full px-3.5 py-2 text-sm font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-none text-slate-900 dark:text-slate-100"
+                >
+                  {cards.map((c) => {
+                    const cardPending = transactions.filter(
+                      (t) =>
+                        t.card_id === c.id &&
+                        !t.is_paid &&
+                        (includeForecastsCard || !t.is_forecast)
+                    )
+                    const sumPending = cardPending.reduce((acc, t) => acc + t.value, 0)
+                    return (
+                      <option key={c.id} value={c.id}>
+                        {c.card_name} ({cardPending.length} pendente(s) • {formatCurrency(sumPending)})
+                      </option>
+                    )
+                  })}
+                </select>
+              </div>
+
+              <label className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeForecastsCard}
+                  onChange={(e) => setIncludeForecastsCard(e.target.checked)}
+                  className="rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                />
+                <span className="text-slate-700 dark:text-slate-300 font-medium">
+                  Incluir também lançamentos previstos/estimados deste cartão
+                </span>
+              </label>
+
+              <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsCardSettleOpen(false)}
+                  disabled={isSettlingCard}
+                  className="px-4 py-2 font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSettlingCard}
+                  className="px-4 py-2 font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isSettlingCard ? 'Quitando...' : 'Quitar Todas do Cartão'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

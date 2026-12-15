@@ -550,3 +550,40 @@ export async function fetchAuditStats(): Promise<{
   if (!res.ok) throw new Error('Falha ao buscar estatísticas de auditoria')
   return res.json()
 }
+
+export async function partialSettleTransaction(id: number, paid_amount: number): Promise<Transaction[]> {
+  const res = await fetch(`${BASE_URL}/transactions/${id}/partial-settle`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paid_amount }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Erro ao quitar parcialmente' }))
+    throw new Error(err.detail || 'Falha ao quitar parcialmente a conta')
+  }
+  return res.json()
+}
+
+export async function settleTransactionsByCard(data: {
+  card_id: number
+  month: string
+  include_forecasts?: boolean
+}): Promise<{
+  card_id: number
+  card_name: string
+  month: string
+  settled_count: number
+  settled_amount: number
+  message: string
+}> {
+  const res = await fetch(`${BASE_URL}/transactions/settle-by-card`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Erro ao quitar contas do cartão' }))
+    throw new Error(err.detail || 'Falha ao quitar contas do cartão')
+  }
+  return res.json()
+}

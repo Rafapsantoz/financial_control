@@ -15,11 +15,13 @@ from app.models.owner import Owner
 from app.models.card import Card
 from app.models.category import Category
 from app.schemas.transaction import (
+    PartialSettleRequest,
+    ReplicateInstallmentsRequest,
+    SettleByCardRequest,
     TransactionCreate,
-    TransactionUpdate,
     TransactionResponse,
     TransactionSplitRequest,
-    ReplicateInstallmentsRequest,
+    TransactionUpdate,
 )
 from app.services.audit_service import record_audit_log, serialize_data
 
@@ -780,3 +782,154 @@ async def project_all_installments(
     from app.services.gemini_service import project_missing_installments_service
 
     return await project_missing_installments_service(db)
+
+
+@router.post("/{id}/partial-settle", response_model=List[TransactionResponse], status_code=status.HTTP_200_OK)
+async def partial_settle_transaction(
+    id: int,
+    payload: PartialSettleRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Quita parcialmente uma transação:
+    - Se paid_amount >= value, marca a transação como paga integralmente.
+    - Se paid_amount < value, atualiza a transação atual para o valor pago (is_paid=True)
+      e cria uma nova transação pendente com o saldo restante.
+    """
+    tx = await db.get(Transaction, id)
+    if not tx:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Transação com ID {id} não encontrada.",
+        )
+
+    if tx.is_paid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Esta transação já está quitada.",
+        )
+
+    orig_val = round(float(tx.value), 2)
+    paid_val = round(float(payload.paid_amount), 2)
+    old_snapshot = serialize_data(tx)
+
+    if paid_val >= orig_val:
+        tx.is_paid = True
+        tx.comment = f"{tx.comment or ''} [Quitado integralmente]".strip()
+        await record_audit_log(
+            db=db,
+            action="SETTLE",
+            entity_type="TRANSACTION",
+            entity_id=tx.id,
+            description=f"Transação #{tx.id} ('{tx.description}') quitada integralmente (R$ {orig_val:.2f})",
+            old_values=old_snapshot,
+            new_values=tx,
+        )
+        await db.commit()
+        await db.refresh(tx)
+        return [tx]
+
+    remainder = round(orig_val - paid_val, 2)
+    base_comment = tx.comment or ""
+
+    tx.value = paid_val
+    tx.is_paid = True
+    tx.comment = f"{base_comment} [Quitado parcialmente R$ {paid_val:.2f} de R$ {orig_val:.2f}]".strip()
+
+    rem_tx = Transaction(
+        dt_lcto=tx.dt_lcto,
+        description=tx.description,
+        value=remainder,
+        owner_id=tx.owner_id,
+        card_id=tx.card_id,
+        type_id=tx.type_id,
+        total_parcs=tx.total_parcs,
+        cur_parcs=tx.cur_parcs,
+        comment=f"{base_comment} [Saldo restante R$ {remainder:.2f} pós quitação parcial de #{tx.id}]".strip(),
+        invoice_month=tx.invoice_month,
+        is_paid=False,
+        is_forecast=tx.is_forecast,
+        entry_type=tx.entry_type or "expense",
+    )
+    db.add(rem_tx)
+    await db.flush()
+
+    await record_audit_log(
+        db=db,
+        action="SETTLE",
+        entity_type="TRANSACTION",
+        entity_id=tx.id,
+        description=f"Quitação parcial da transação #{tx.id} ('{tx.description}'): pago R$ {paid_val:.2f}, restante R$ {remainder:.2f} (#{rem_tx.id})",
+        old_values=old_snapshot,
+        new_values={"paid_tx": serialize_data(tx), "remaining_tx": serialize_data(rem_tx)},
+    )
+
+    await db.commit()
+    await db.refresh(tx)
+    await db.refresh(rem_tx)
+    return [tx, rem_tx]
+
+
+@router.post("/settle-by-card", status_code=status.HTTP_200_OK)
+async def settle_transactions_by_card(
+    payload: SettleByCardRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Quita todas as transações pendentes de um determinado cartão no mês informado.
+    """
+    card = await db.get(Card, payload.card_id)
+    if not card:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Cartão com ID {payload.card_id} não encontrado.",
+        )
+
+    query = select(Transaction).where(
+        Transaction.card_id == payload.card_id,
+        Transaction.invoice_month == payload.month,
+        Transaction.is_paid == False,
+    )
+    if not payload.include_forecasts:
+        query = query.where(Transaction.is_forecast == False)
+
+    pending_txs = (await db.execute(query)).scalars().all()
+    if not pending_txs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Não há contas pendentes para o cartão '{card.card_name}' em {payload.month}.",
+        )
+
+    settled_ids = []
+    settled_amount = 0.0
+    for tx in pending_txs:
+        tx.is_paid = True
+        settled_ids.append(tx.id)
+        settled_amount = round(settled_amount + float(tx.value), 2)
+
+    await record_audit_log(
+        db=db,
+        action="SETTLE",
+        entity_type="CARD",
+        entity_id=card.id,
+        description=f"Todas as {len(settled_ids)} conta(s) do cartão '{card.card_name}' em {payload.month} quitadas (Total: R$ {settled_amount:.2f})",
+        new_values={
+            "card_id": card.id,
+            "card_name": card.card_name,
+            "month": payload.month,
+            "settled_count": len(settled_ids),
+            "settled_amount": settled_amount,
+            "settled_tx_ids": settled_ids,
+        },
+    )
+
+    await db.commit()
+
+    return {
+        "card_id": card.id,
+        "card_name": card.card_name,
+        "month": payload.month,
+        "settled_count": len(settled_ids),
+        "settled_amount": settled_amount,
+        "message": f"{len(settled_ids)} conta(s) do cartão '{card.card_name}' quitadas (Total: R$ {settled_amount:.2f}).",
+    }

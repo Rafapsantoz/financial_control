@@ -493,6 +493,7 @@ export function App() {
                 onTogglePaid={handleTogglePaid}
                 onDeleteTransaction={handleDeleteTransaction}
                 onEditTransaction={(tx) => setEditingTransaction(tx)}
+                onRefresh={() => loadMonthData(currentMonth)}
                 isUpdatingId={isUpdatingId}
               />
             </section>
