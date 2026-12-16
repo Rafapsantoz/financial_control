@@ -74,10 +74,10 @@ export const InvoiceOverview: React.FC<InvoiceOverviewProps> = ({
                 <CreditCard className="w-5 h-5 text-emerald-400" />
               </span>
               <div>
-                <p className="text-xs uppercase tracking-wider text-slate-400 font-semibold">
-                  Fechamento Consolidado & Estimativas
+                <p className="text-xs text-slate-400 font-medium">
+                  Fechamento consolidado e estimativas
                 </p>
-                <h4 className="text-sm font-medium text-slate-200">{cardName}</h4>
+                <h4 className="text-base font-bold text-white">{cardName}</h4>
               </div>
             </div>
             <div className="text-right">
@@ -92,14 +92,14 @@ export const InvoiceOverview: React.FC<InvoiceOverviewProps> = ({
             {/* TOTAL CONSOLIDADO */}
             <div className="bg-white/5 border border-white/10 rounded-xl p-3.5 flex flex-col justify-between">
               <div className="flex items-center justify-between mb-1">
-                <span className="text-[11px] uppercase tracking-wider text-indigo-300 font-bold">
-                  Total Consolidado
+                <span className="text-xs text-indigo-300 font-semibold">
+                  Total consolidado
                 </span>
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
                   Líquido + Previsto
                 </span>
               </div>
-              <div className="text-3xl font-black tracking-tight text-white mt-0.5">
+              <div className="text-3xl font-extrabold tracking-tight text-white mt-0.5 font-display tabular-nums">
                 {formatCurrency(consolidated)}
               </div>
               <p className="text-[11px] text-slate-400 mt-1">
@@ -111,10 +111,10 @@ export const InvoiceOverview: React.FC<InvoiceOverviewProps> = ({
             <div className="bg-white/5 border border-white/10 rounded-xl p-3.5 flex flex-col justify-between">
               <div className="flex items-baseline justify-between gap-2">
                 <div>
-                  <span className="text-[10px] uppercase tracking-wider text-emerald-400 font-bold block">
-                    Total Líquido (Efetivo)
+                  <span className="text-xs text-emerald-400 font-semibold block">
+                    Total líquido (efetivo)
                   </span>
-                  <span className="text-xl font-extrabold text-white">
+                  <span className="text-xl font-extrabold text-white tabular-nums">
                     {formatCurrency(effective)}
                   </span>
                 </div>

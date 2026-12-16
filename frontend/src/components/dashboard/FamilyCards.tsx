@@ -139,14 +139,12 @@ export const FamilyCards: React.FC<FamilyCardsProps> = ({
                 onSelectOwner(isSelected ? null : owner.owner_id)
               }
             }}
-            className={`bg-white dark:bg-slate-900 rounded-xl border shadow-xs transition-all duration-200 cursor-pointer relative overflow-hidden flex flex-col justify-between ${
+            className={`bg-white dark:bg-slate-900 rounded-xl border transition-colors duration-150 cursor-pointer relative overflow-hidden flex flex-col justify-between ${
               isSelected
-                ? 'ring-2 ring-emerald-500 border-emerald-500 shadow-md bg-emerald-50/10 dark:bg-emerald-950/15'
-                : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-md hover:-translate-y-0.5'
+                ? 'ring-2 ring-emerald-500 border-emerald-500 shadow-sm bg-emerald-50/10 dark:bg-emerald-950/15'
+                : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
             }`}
           >
-            {/* Top decorative gradient bar */}
-            <div className={`h-1 w-full bg-gradient-to-r ${config.color} absolute top-0 left-0`} />
 
             {/* COMPACT CARD CONTENT */}
             <div className="p-4 pt-4.5">
